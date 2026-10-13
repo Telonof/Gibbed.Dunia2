@@ -25,6 +25,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Xml;
 using System.Xml.XPath;
 using Gibbed.Dunia2.BinaryObjectInfo.Definitions;
 using Gibbed.Dunia2.FileFormats;
@@ -86,14 +87,21 @@ namespace Gibbed.Dunia2.BinaryObjectInfo
 
                 string fieldName;
                 uint fieldNameHash;
+                int lineNum = ((IXmlLineInfo)fields.Current).LineNumber;
 
                 LoadNameAndHash(fields.Current, out fieldName, out fieldNameHash);
 
                 FieldType fieldType;
                 var fieldTypeName = fields.Current.GetAttribute("type", "");
+                if (string.IsNullOrWhiteSpace(fieldTypeName))
+                {
+                    Console.WriteLine($"Could not find a field type on line {lineNum}.");   
+                    throw new InvalidOperationException();
+                }
+                
                 if (!Enum.TryParse(fieldTypeName, true, out fieldType))
                 {
-                    Console.WriteLine($"{fieldTypeName} is not a valid field type.");
+                    Console.WriteLine($"{fieldTypeName} is not a valid field type on line {lineNum}.");
                     throw new InvalidOperationException();
                 }
 
@@ -108,7 +116,7 @@ namespace Gibbed.Dunia2.BinaryObjectInfo
                 }
 
                 var fieldDef = objectDef != null ? objectDef.GetFieldDefinition(fieldNameHash, chain) : null;
-                var data = FieldTypeSerializers.Serialize(fieldDef, fieldType, arrayFieldType, fields.Current) ?? throw new InvalidOperationException();
+                var data = FieldTypeSerializers.Serialize(fieldDef, fieldType, arrayFieldType, fields.Current) ?? throw new InvalidOperationException($"Invalid field on line {lineNum}");
                 node.Fields.Add(fieldNameHash, data);
             }
 
