@@ -86,7 +86,7 @@ namespace Gibbed.ProjectData
             var manager = new Manager();
 
             string projectPath;
-            projectPath = Path.GetDirectoryName(AppContext.BaseDirectory);
+            projectPath = File.Exists(AppContext.BaseDirectory) ? Path.GetDirectoryName(AppContext.BaseDirectory) : AppContext.BaseDirectory;
             projectPath = Path.Combine(projectPath, "projects");
 
             manager._ProjectPath = projectPath;
