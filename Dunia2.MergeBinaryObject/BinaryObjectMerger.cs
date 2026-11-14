@@ -1,5 +1,7 @@
+using System.Collections.Concurrent;
 using Gibbed.Dunia2.BinaryObjectInfo;
 using Gibbed.Dunia2.FileFormats;
+using System.Xml;
 using System.Xml.Linq;
 using System.Xml.XPath;
 
@@ -10,29 +12,86 @@ namespace Dunia2.MergeBinaryObject
 
         private readonly HashSet<string> _loadedMods;
 
+        private readonly ConcurrentDictionary<string, Dictionary<ulong, BinaryObject>> _cachedIds = [];
+
+        private readonly Importing _importing = new(InfoManager.Load(Gibbed.ProjectData.Manager.Load().ActiveProject.ListsPath));
+
 
         public BinaryObjectMerger(HashSet<string> loadedMods)
         {
             _loadedMods = loadedMods;
         }
 
-        public BinaryObject Merge(BinaryObject root, XDocument file)
+        public void InsertAllIds(string fileName, BinaryObject root)
         {
+            _cachedIds.TryAdd(fileName, []);
+
+            foreach (BinaryObject obj in root.Children)
+            {
+                if (TryGetId(obj, out ulong id))
+                    _cachedIds[fileName].TryAdd(id, obj);
+            }
+        }
+
+        public BinaryObject Merge(BinaryObject root, XDocument file, string fileName, int logId)
+        {
+            PassthroughData passthroughData = new PassthroughData
+            {
+                CachedFilename = fileName,
+                LogId = logId
+            };
+
+            //Store variables into data first.
+            XElement? variables = file.Root?.Element("variables");
+            if (variables != null)
+            {
+                foreach (XElement variable in variables.Elements())
+                {
+                    string? fieldVal = variable.Attribute("type")?.Value;
+                    passthroughData.Variables.Add(new UserVariable
+                    {
+                        Name = variable.Name.LocalName.ToLower(),
+                        Value = variable.Value,
+                        Type = string.IsNullOrWhiteSpace(fieldVal) ? "BinHex" : fieldVal
+                    });
+                }
+            }
+
             foreach (XElement node in file.Root.Elements())
             {
-                bool checkForModdedUids = false;
+                BinaryObject? obj = null;
+                bool idSystem = false;
+                passthroughData.moddedUid = false;
 
-                if (node.NodeType == System.Xml.XmlNodeType.Comment)
+                if (node.NodeType == XmlNodeType.Comment)
+                    continue;
+
+                if (node.Name.LocalName.Equals("variables"))
                     continue;
 
                 if (node.Attribute("modded") != null && node.Attribute("modded").Value == "1")
+                    passthroughData.moddedUid = true;
+
+                //if someone puts an id, use that as the parent
+                if (node.Attribute("id") != null)
                 {
-                    checkForModdedUids = true;
+                    BinaryObject? specifiedObj = GrabSpecifiedObject(node.Attribute("id").Value, ((IXmlLineInfo)node).LineNumber, passthroughData);
+                    if (specifiedObj == null)
+                    {
+                        Console.WriteLine($"Could not find id {node.Attribute("id").Value}.");
+                        continue;
+                    }
+
+                    obj = specifiedObj;
+                    idSystem = true;
+
+                    if (node.Attribute("depth") == null)
+                        node.SetAttributeValue("depth", "root");
                 }
 
                 if (node.Attribute("depth") == null)
                 {
-                    Console.WriteLine("Depth not found, skipping command.");
+                    Console.WriteLine($"Depth not found on line {((IXmlLineInfo)node).LineNumber}, skipping command.");
                     continue;
                 }
 
@@ -41,191 +100,312 @@ namespace Dunia2.MergeBinaryObject
 
                 if (depth.Count == 0)
                 {
-                    Console.WriteLine("Depth is empty, skipping command.");
+                    Console.WriteLine($"Depth is empty on line {((IXmlLineInfo)node).LineNumber}, skipping command.");
                     continue;
                 }
 
                 //Modder should not be allowed to delete the root of a file
-                if (depth[0].Equals("root") && node.Name.LocalName.Equals("delete"))
+                if (depth[0].Equals("root") && node.Name.LocalName.Equals("delete") && obj == null)
                 {
                     Console.WriteLine("Deleting the entire file is not allowed ;)");
                     continue;
                 }
 
-                Console.Write($"Attempting to modify {fullDepth}... ");
+                Console.WriteLine($"[{passthroughData.LogId}]: Modifying depth {fullDepth} {(idSystem ? $"at entity {node.Attribute("id").Value} " : "")}on line {((IXmlLineInfo)node).LineNumber}... ");
 
-                if (!ParseValidMods(node))
+                if (!ParseValidMods(node, passthroughData))
                     continue;
 
                 //Find parent BinaryObject (used for deleting objects)
-                BinaryObject parent = Traverse(root, depth, checkForModdedUids);
-                BinaryObject obj = parent;
+                BinaryObject? parent = Traverse(obj ?? root, depth, passthroughData);
+                obj = parent;
 
                 //Remove all but the last one so we have a faster traverse
                 depth.RemoveRange(0, depth.Count - 1);
 
-                if (!depth[0].Equals("root"))
-                    obj = Traverse(parent, depth, checkForModdedUids, 1);
+                if (depth.Count > 0 && !depth[0].Equals("root"))
+                    obj = Traverse(parent, depth, passthroughData, 1);
+
+                if (depth.Count > 0 && depth[0].Equals("root") && idSystem)
+                    parent = root;
 
                 if (obj == null)
                 {
-                    Console.WriteLine("BinaryObject not found or deleted, skipping command.");
+                    Console.WriteLine($"[{passthroughData.LogId}]: BinaryObject not found or deleted, skipping command.");
                     continue;
                 }
+
+                TryGetId(obj, out ulong id);
 
                 switch (node.Name.LocalName)
                 {
                     case "add":
-                        AddObject("", node.Elements(), obj);
-                        Console.WriteLine("Success");
+                        AddObject(node.Elements(), obj, passthroughData);
+                        Console.WriteLine($"[{passthroughData.LogId}]: Finished");
                         break;
                     case "edit":
-                        EditObject(node, obj);
+                        EditObject(node, obj, passthroughData);
+                        Console.WriteLine($"[{passthroughData.LogId}]: Finished");
                         break;
                     case "editall":
-                        ScanAllFields(node, obj);
-                        Console.WriteLine("Success");
+                        ScanAllFields(node, obj, passthroughData);
+                        Console.WriteLine($"[{passthroughData.LogId}]: Finished");
                         break;
                     case "delete":
-                        parent.Children.Remove(obj);
-                        Console.WriteLine("Success");
+                        DeleteObject(node, parent, obj, passthroughData, id);
+                        Console.WriteLine($"[{passthroughData.LogId}]: Finished");
                         break;
                 }
             }
             return root;
         }
 
-        private void AddObject(string fileName, IEnumerable<XElement> xmlData, BinaryObject obj)
+        private void AddObject(IEnumerable<XElement> xmlData, BinaryObject obj, PassthroughData passthroughData)
         {
-            string baseName = Path.GetFileNameWithoutExtension(fileName);
-            var importing = new Importing(InfoManager.Load(Gibbed.ProjectData.Manager.Load().ActiveProject.ListsPath));
             foreach (XElement element in xmlData)
             {
-                BinaryObject newObject = importing.Import(null, baseName, element.CreateNavigator());
-                int childPos = (obj.Children.LastOrDefault()?.ChildIndex ?? 0) + 1;
-                InsertUids(newObject, obj.Uid, childPos);
-                obj.Children.Add(newObject);
+                AddObject(element, obj, passthroughData);
             }
         }
 
-        /* Edit commands can have multiple fields edited into it's depth. So we read the whole object for every single field to merge into the file. */
-        private void EditObject(XElement xmlData, BinaryObject obj)
+        private void AddObject(XElement element, BinaryObject obj, PassthroughData passthroughData)
         {
-            bool fullSuccess = true;
+            //Dump custom variables into element before importing
+            var variableFields = element.Descendants("field").Where(field => field.Attribute("type")?.Value == "Variable");
+            if (variableFields.Any(field => !ModifyFieldWithVariable(field, passthroughData)))
+                return;
 
+            BinaryObject newObject = _importing.Import(null, string.Empty, element.CreateNavigator());
+            ulong id = 0;
+
+            //grab id if it exists
+            if (newObject.Fields.TryGetValue(0x11d3633a, out byte[]? value))
+                id = BitConverter.ToUInt64(value);
+
+            //change obj if found in cached
+            if (id != 0 && _cachedIds[passthroughData.CachedFilename].TryGetValue(id, out BinaryObject? main))
+            {
+                Console.WriteLine($"[{passthroughData.LogId}]: Merging with existing id {id}");
+
+                foreach (var field in newObject.Fields)
+                {
+                    main.Fields[field.Key] = field.Value;
+                }
+
+                foreach (var child in newObject.Children)
+                {
+                    main.Children.Add(child);
+                    InsertUids(child);
+                }
+
+                return;
+            }
+
+            InsertUids(newObject);
+            obj.Children.Add(newObject);
+
+            //cache this id if not found
+            if (id != 0 && !_cachedIds[passthroughData.CachedFilename].ContainsKey(id))
+                _cachedIds[passthroughData.CachedFilename][id] = newObject;
+        }
+
+        //New objects should be given null Child Indexes as these are designed to find original depth values.
+        private void InsertUids(BinaryObject obj)
+        {
+            obj.ChildIndex = -1;
+            foreach (BinaryObject child in obj.Children)
+            {
+                InsertUids(child);
+            }
+        }
+
+        /* Edit commands can have multiple fields edited into its depth. So we read the whole object for every single field to merge into the file. */
+        private void EditObject(XElement xmlData, BinaryObject obj, PassthroughData passthroughData, bool editAll = false)
+        {
             foreach (XElement node in xmlData.Elements())
             {
-                if (!EditField(node, obj))
-                    fullSuccess = false;
+                EditField(node, obj, editAll, passthroughData);
             }
-
-            if (fullSuccess)
-                Console.WriteLine("Success");
         }
 
-        private bool EditField(XElement node, BinaryObject obj)
+        private void EditField(XElement node, BinaryObject obj, bool editAll, PassthroughData passthroughData)
         {
+            uint id = GetFieldHash(node);
+
+            if (node.Name.LocalName.Equals("object") && !editAll)
+            {
+                BinaryObject? child = SearchByNameAndIndex(obj, node, passthroughData, id);
+
+                switch (child)
+                {
+                    case null when id == 0:
+                        Console.WriteLine($"[{passthroughData.LogId}]: Could not find depth or name on line {((IXmlLineInfo)node).LineNumber}.");
+                        return;
+                    case null:
+                        AddObject(node, obj, passthroughData);
+                        return;
+                    default:
+                        EditObject(node, child, passthroughData);
+                        return;
+                }
+            }
+
+            if (!obj.Fields.ContainsKey(id) && editAll)
+                return;
+
             if (node.Attribute("hash") == null && node.Attribute("name") == null)
             {
-                Console.WriteLine($"Couldn't find a hash or name attribute in {node}.");
-                return false;
+                Console.WriteLine($"[{passthroughData.LogId}]: Couldn't find a hash or name attribute in {node}.");
+                return;
             }
 
             if (node.Attribute("type") == null)
             {
-                Console.WriteLine($"Couldn't find a type attribute in {node}.");
-                return false;
+                Console.WriteLine($"[{passthroughData.LogId}]: Couldn't find a type attribute in {node}.");
+                return;
             }
 
-            uint id = GetFieldHash(node);
+            if (!ModifyFieldWithVariable(node, passthroughData))
+                return;
 
-            string value = node.Value;
             if (!Enum.TryParse(node.Attribute("type").Value, true, out FieldType type))
             {
-                Console.WriteLine($"Unknown field type: {node.Attribute("type").Value}");
-                return false;
+                Console.WriteLine($"[{passthroughData.LogId}]: Unknown field type: {node.Attribute("type").Value}");
+                return;
             }
 
             byte[]? bytes = FieldTypeSerializers.Serialize(type, node.Value);
             if (bytes == null)
-                return false;
+                return;
 
-            if (!obj.Fields.TryAdd(id, bytes))
-            {
+            if (obj.Fields.TryAdd(id, bytes))
+                return;
+
+            if (string.IsNullOrWhiteSpace(node.Value))
                 //Delete field if value is empty
-                if (string.IsNullOrWhiteSpace(value))
-                {
-                    obj.Fields.Remove(id);
-                    return true;
-                }
-
+                obj.Fields.Remove(id);
+            else
                 //Replace value in field
                 obj.Fields[id] = bytes;
-            }
-
-            return true;
         }
 
         //When it comes to editing all fields only fields that exist should work.
         //We do not want a new field for every object if someone sets the depth to root.
-        private void ScanAllFields(XElement xmlData, BinaryObject obj)
+        private void ScanAllFields(XElement xmlData, BinaryObject obj, PassthroughData passthroughData)
         {
             foreach (XElement node in xmlData.Elements())
             {
-                uint key = GetFieldHash(node);
-                if (!obj.Fields.ContainsKey(key))
-                    continue;
-
-                EditField(node, obj);
+                EditField(node, obj, true, passthroughData);
             }
 
             foreach (BinaryObject child in obj.Children)
             {
-                ScanAllFields(xmlData, child);
+                ScanAllFields(xmlData, child, passthroughData);
             }
         }
 
-        private void InsertUids(BinaryObject obj, string origUid, int index)
+        private void DeleteObject(XElement element, BinaryObject parent, BinaryObject obj, PassthroughData passthroughData, ulong parentId)
         {
-            origUid += $":{index}";
-            obj.Uid = origUid;
-            //New objects should not be given Child Indexes as these are designed to find original depth values.
-            obj.ChildIndex = -1;
-            for (int i = 0; i < obj.Children.Count; i++)
+            var childElements = element.Elements("object");
+            if (childElements.Count() == 0)
             {
-                InsertUids(obj.Children[0], origUid, i);
+                parent.Children.Remove(obj);
+                _cachedIds[passthroughData.CachedFilename].Remove(parentId);
+                return;
+            }
+
+            foreach (XElement child in childElements)
+            {
+                uint id = GetFieldHash(child);
+
+                BinaryObject? childObj = SearchByNameAndIndex(obj, child, passthroughData, id);
+
+                if (childObj == null)
+                {
+                    Console.WriteLine($"[{passthroughData.LogId}]: Could not find depth or name on line {((IXmlLineInfo)element).LineNumber}.");
+                    continue;
+                }
+
+                DeleteObject(child, obj, childObj, passthroughData, 0);
             }
         }
 
-        private BinaryObject Traverse(BinaryObject obj, List<string> depth, bool moddedUid, int depthCountThreshold = 2)
+        //We look to see if there is a modded object that is being requested through id.
+        //This way we can let modders easily specify that they want to edit/delete/etc. a specific object not in the base game.
+        private BinaryObject? GrabSpecifiedObject(string idStr, int lineNumber, PassthroughData passthroughData)
         {
-            if (depth.Count < depthCountThreshold)
+            ulong id = 0;
+
+            if (string.IsNullOrWhiteSpace(idStr))
+            {
+                Console.WriteLine($"id attribute is empty on line {lineNumber}.");
+                return null;
+            }
+
+            //0xFFFFFFFFFFFFFFFF
+            if (idStr.StartsWith("0x") && idStr.Length == 18)
+                id = BitConverter.ToUInt64(Convert.FromHexString(idStr.Substring(2)));
+
+            if (id == 0)
+                ulong.TryParse(idStr, out id);
+
+            if (id != 0 && _cachedIds[passthroughData.CachedFilename].TryGetValue(id, out var obj))
                 return obj;
 
-            //Rid of child we need at the moment then recursively get through until we have our target
-            if (!int.TryParse(depth.First(), out int index))
-                throw new FormatException("Bad depth value, is it formatted correctly?");
+            Console.WriteLine($"Could not find object {idStr} on line {lineNumber}, skipping command.");
+            return null;
+        }
 
-            depth.RemoveAt(0);
-
-            if (obj == null || (moddedUid && index >= obj.Children.Count))
-                return null;
-
-            //If original instead, grab the last child, if it's index is less or no childs were found then it's also a goner.
-            if (index >= obj.Children.Count && (obj.Children.Count == 0 || obj.Children.Last().ChildIndex < index))
-                return null;
-
-            //If the childIndex does not match that means this depth has been modified, find the original childIndex if possible.
-            if (!moddedUid && (index >= obj.Children.Count || obj.Children[index].ChildIndex != index))
+        private BinaryObject? SearchByNameAndIndex(BinaryObject obj, XElement element, PassthroughData passthroughData, uint id)
+        {
+            if (!int.TryParse(element.Attribute("depth")?.Value, out int index) && id == 0)
             {
-                BinaryObject foundChild = obj.Children.FirstOrDefault(child => child.ChildIndex == index);
-                if (foundChild == null)
-                    return null;
-
-                index = obj.Children.IndexOf(foundChild);
+                Console.WriteLine($"[{passthroughData.LogId}]: Could not find depth or name on line {((IXmlLineInfo)element).LineNumber}.");
+                return null;
             }
 
-            return Traverse(obj.Children[index], depth, moddedUid);
+            BinaryObject? child = id == 0 ? Traverse(obj, [index.ToString()], passthroughData, 1) : obj.Children.Where(child => child.NameHash == id).ElementAtOrDefault(index);
+            //We do this to stay strict on modded objects. If a command is looking for the original depth and it got deleted/doesn't exist the mod maker should know.
+            if (child != null && !passthroughData.moddedUid && child.ChildIndex == -1)
+                child = null;
+
+            return child;
+        }
+
+        private BinaryObject? Traverse(BinaryObject? obj, List<string> depth, PassthroughData passthroughData, int depthCountThreshold = 2)
+        {
+            while (true)
+            {
+                if (obj == null) return null;
+
+                if (depth.Count < depthCountThreshold) return obj;
+
+                //Rid of child we need at the moment then recursively get through until we have our target
+                if (!int.TryParse(depth.First(), out int index))
+                {
+                    Console.WriteLine($"[{passthroughData.LogId}]: Bad depth value, is it formatted correctly?");
+                    return null;
+                }
+
+                depth.RemoveAt(0);
+
+                if (passthroughData.moddedUid && index >= obj.Children.Count) return null;
+
+                //If original instead, grab the last child, if it's index is less or no childs were found then it's also a goner.
+                if (index >= obj.Children.Count && (obj.Children.Count == 0 || obj.Children.Last().ChildIndex < index)) return null;
+
+                //If the childIndex does not match that means this depth has been modified, find the original childIndex if possible.
+                if (!passthroughData.moddedUid && (index >= obj.Children.Count || obj.Children[index].ChildIndex != index))
+                {
+                    BinaryObject foundChild = obj.Children.FirstOrDefault(child => child.ChildIndex == index);
+                    if (foundChild == null) return null;
+
+                    index = obj.Children.IndexOf(foundChild);
+                }
+
+                obj = obj.Children[index];
+                depthCountThreshold = 2;
+            }
         }
 
         private uint GetFieldHash(XElement element)
@@ -247,7 +427,17 @@ namespace Dunia2.MergeBinaryObject
             return 0;
         }
 
-        private bool ParseValidMods(XElement element)
+        private bool TryGetId(BinaryObject obj, out ulong id)
+        {
+            id = 0;
+            if (!obj.Fields.TryGetValue(0x11d3633a, out byte[]? value))
+                return false;
+
+            id = BitConverter.ToUInt64(value);
+            return true;
+        }
+
+        private bool ParseValidMods(XElement element, PassthroughData passthroughData)
         {
             //check for blacklisted mods
             XAttribute attribute = element.Attribute("blacklisted_mods");
@@ -258,7 +448,7 @@ namespace Dunia2.MergeBinaryObject
                 {
                     if (_loadedMods.Contains(mod))
                     {
-                        Console.WriteLine($"Blacklisted mod {mod} found, skipping...");
+                        Console.WriteLine($"[{passthroughData.LogId}]: Blacklisted mod {mod} found, skipping...");
                         return false;
                     }
                 }
@@ -273,7 +463,7 @@ namespace Dunia2.MergeBinaryObject
                 {
                     if (!_loadedMods.Contains(mod))
                     {
-                        Console.WriteLine($"Required mod {mod} not found, skipping...");
+                        Console.WriteLine($"[{passthroughData.LogId}]: Required mod {mod} not found, skipping...");
                         return false;
                     }
                 }
@@ -281,5 +471,45 @@ namespace Dunia2.MergeBinaryObject
 
             return true;
         }
+
+        private bool ModifyFieldWithVariable(XElement field, PassthroughData passthroughData)
+        {
+            UserVariable? userVar = passthroughData.Variables.FirstOrDefault(customVariable => customVariable.Name.Equals(field.Value.ToLower()));
+
+            if (field.Attribute("type")?.Value != "Variable")
+                return true;
+
+            if (userVar == null)
+            {
+                Console.WriteLine($"[{passthroughData.LogId}]: Could not find variable {field.Value}");
+                return false;
+            }
+
+            if (field.Attribute("type") == null)
+            {
+                Console.WriteLine($"[{passthroughData.LogId}]: Could not find type attribute.");
+                return false;
+            }
+
+            field.Attribute("type").Value = userVar.Type;
+            field.Value = userVar.Value;
+            return true;
+        }
+    }
+
+    internal record UserVariable
+    {
+        public required string Name, Type, Value;
+    }
+
+    internal record PassthroughData
+    {
+        public readonly HashSet<UserVariable> Variables = [];
+
+        public required int LogId;
+
+        public required string CachedFilename;
+
+        public bool moddedUid;
     }
 }
