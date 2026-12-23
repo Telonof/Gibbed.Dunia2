@@ -14,14 +14,17 @@
 	<RuntimeIdentifiers>win-x64;linux-x64</RuntimeIdentifiers>
   </PropertyGroup>
   <ItemGroup>
-    <Content Include="lzo_32.dll">
+	  <Content Include="lzo_32.dll">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </Content>
-    <Content Include="lzo_64.dll">
+	  <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
+	</Content>
+	  <Content Include="lzo_64.dll">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </Content>
+	  <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
+	</Content>
 	<Content Include="libminilzo">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+	  <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
 	</Content>
   </ItemGroup>
   <ItemGroup>
