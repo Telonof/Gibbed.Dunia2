@@ -179,7 +179,7 @@ namespace Dunia2.MergeBinaryObject
             ulong id = 0;
 
             //grab id if it exists
-            if (newObject.Fields.TryGetValue(0x11d3633a, out byte[]? value))
+            if (newObject.NameHash == 0x0984415E && newObject.Fields.TryGetValue(0x11d3633a, out byte[]? value))
                 id = BitConverter.ToUInt64(value);
 
             //change obj if found in cached
